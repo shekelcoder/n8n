@@ -158,12 +158,47 @@ The `hd` request parameter alone is only a UI hint. The `hd` claim is what we en
    This is **not** the same path as the owner's invite. It calls `UserService.inviteUsers`, so it skips three things:
    the checks of `UserService.inviteUser`, the `user.invited` hook, and the email if SMTP is ever set up. That's
    acceptable for a member shell, and it's why the plugin never takes a role from input.
-3. Anyone else is refused with `sso_error=not_invited`. Being in `shekel.africa` alone does not let you in unless
+3. **Group allow-list (off by default).** `SHEKEL_SSO_ALLOW_GROUPS` is a comma-separated list of Google Group
+   addresses, for example `n8n-users@shekel.africa`. We check membership of each listed group with the Admin SDK
+   Directory API `members.hasMember(groupKey, memberKey)`. The check counts direct and nested membership in the same
+   domain ([reference](https://developers.google.com/workspace/admin/directory/reference/rest/v1/members/hasMember)).
+   A member with no user row is created as a member shell, the same way as in step 2.
+4. Anyone else is refused with `sso_error=not_invited`. Being in `shekel.africa` alone does not let you in unless
    the domain allow-list is on.
 
-**Group allow-list: not in v1.** Reading Google Groups needs the Admin SDK Directory API with domain-wide
-delegation. That is a long-lived, high-value credential on the n8n host. It is not worth it for two users. We will
-add it in its own ADR if we need it.
+**Group check details.**
+
+- **Why there is a lookup at all.** Google ID tokens carry no `groups` claim, so the plugin must ask Google.
+- **Credential.** We use a Google Cloud service account with **no domain-wide delegation**. In the Admin console it
+  gets only the prebuilt read-only **Groups Reader** admin role. Since 2020, a service account with an admin role can
+  call the Groups APIs as itself
+  ([Workspace Updates, 2020-08](https://workspaceupdates.googleblog.com/2020/08/use-service-accounts-google-groups-without-domain-wide-delegation.html),
+  [Cloud Identity setup](https://cloud.google.com/identity/docs/how-to/setup),
+  [admin roles](https://support.google.com/a/answer/9807615)). The OAuth scope is
+  `admin.directory.group.member.readonly`. If the key leaks, it can read group memberships and do nothing else. It
+  cannot act as a user, unlike a key with domain-wide delegation.
+  - **To verify before building:** Google's docs show this for the Group Administrator role. That `hasMember` works
+    with only Groups Reader is an assumption. The builder must try it once on the real tenant before writing code.
+    If Groups Reader is not enough, fall back to Group Administrator. It can change groups, so record that we
+    accepted the risk.
+- **Not used: `checkTransitiveMembership`** (Cloud Identity). It needs Workspace Enterprise or Cloud Identity
+  Premium ([docs](https://cloud.google.com/identity/docs/how-to/query-memberships)), and `hasMember` is enough within
+  one domain.
+- **Fail closed.** If the Directory call fails or times out (3 s), the group step refuses with
+  `sso_error=group_check_failed`. Steps 1 and 2 still let in invited and allow-listed users, so a Google outage does
+  not lock out staff who were invited by name.
+- **Removal from a group.**
+  - Users created through a group are recorded in n8n's `settings` table, key `shekel-sso.provisionedByGroup.<userId>`,
+    through the non-`.ee` `SettingsRepository`.
+  - At each SSO sign-in, those users must still be in a listed group, even though they now have a user row.
+    Otherwise they are refused.
+  - Users invited by name are not affected.
+  - An open session ends within 12 h. To cut access at once, `disabled = true` in n8n (off-boarding runbook).
+- **A group address cannot sign in itself.** A Google Group is a mailing list, not an account. Only its member
+  accounts sign in. A shared mailbox that is a real account (a user, not a group) is just another email on the
+  email allow-list, and we advise against it, because it hides who did what.
+- **Config:** `SHEKEL_SSO_ALLOW_GROUPS`, and `SHEKEL_SSO_GROUPS_SA_KEY_FILE` (the service-account JSON, mode 0400, owned
+  by the n8n user, from the secret store).
 
 **Pending invitees** (invited, not yet accepted, so no password yet). n8n has no free *service* that accepts an
 invite. `processInvitationAcceptance` is a private method of `InvitationController`
@@ -206,7 +241,8 @@ never stops n8n from starting.
 - `SHEKEL_SSO_CLIENT_ID` and `SHEKEL_SSO_CLIENT_SECRET` (from the secret store, as other services);
 - `SHEKEL_SSO_REDIRECT_URL=https://n8n.shekel.africa/rest/shekel-sso/callback`;
 - `SHEKEL_SSO_HOSTED_DOMAIN=shekel.africa`;
-- `SHEKEL_SSO_ALLOW_EMAILS` and `SHEKEL_SSO_ALLOW_DOMAINS` (both empty);
+- `SHEKEL_SSO_ALLOW_EMAILS`, `SHEKEL_SSO_ALLOW_DOMAINS` and `SHEKEL_SSO_ALLOW_GROUPS` (all empty);
+- `SHEKEL_SSO_GROUPS_SA_KEY_FILE` (only when groups are used);
 - `SHEKEL_SSO_STATE_SECRET`.
 
 The Google OAuth client is of type "Web application", internal to the Workspace, with exactly that one redirect URI.
@@ -278,6 +314,9 @@ secrets).
 | A forged or replayed ID token | `openid-client` checks the signature against Google's JWKS, plus the issuer, audience and expiry. The token is fetched over TLS on the back channel and never taken from the browser. |
 | A user is removed from Google but still holds a session | The session lasts at most 12 h. Off-boarding also means `disabled = true` in n8n, which ends the session at once (`auth.service.ts:471`). This goes in the off-boarding runbook. |
 | An SSO user gets a local password through "forgot password" | Reset mail needs n8n's SMTP settings (`N8N_SMTP_*`). We have not checked whether `Processor` sets them. That is open point O2. |
+| The groups service-account key leaks | It has no domain-wide delegation and only the read-only Groups Reader role, so it can read group memberships and nothing else. The file is 0400 and owned by the n8n user. Rotate it yearly. |
+| Someone is removed from the group but keeps access | Users created through a group are checked against the group at every sign-in. Open sessions last at most 12 h, and `disabled = true` ends one at once. |
+| A Groups API outage | The group step fails closed. Users invited by name still get in. |
 | Privilege escalation through the plugin | The plugin only finds members, or creates them when the allow-list is on. It never sets roles, and the owner and admin cannot be created through SSO. |
 | An n8n upgrade changes `HooksService` or the module paths | The start-up self-check turns this into "SSO off, passwords still work", and the contract test catches it before deploy. |
 | Hook code is a supply-chain path into the n8n process | One runtime dependency (`openid-client`), with a pinned version and lockfile. It is installed from our own tarball, not with `npm i` on the host. |
@@ -308,6 +347,9 @@ secrets).
     bad nonce must each be refused;
   - who gets in: an invited member, a pending invitee, a disabled user, a service account, an unknown address
     with the allow-list on and with it off, and a mixed-case email;
+  - groups (Directory API stubbed): a member of a listed group with no user row is created; a non-member is
+    refused; an API error or timeout refuses only the group step; a group-created user who has left the group is
+    refused; a user invited by name who is not in any group still gets in;
   - state cookie: tampered, expired, or missing.
 - **Contract (CI, runs for each n8n version we deploy):**
   - Start a real n8n from npm with SQLite in a temp `N8N_USER_FOLDER`, with the hook loaded. The OIDC issuer is a
@@ -333,7 +375,9 @@ secrets).
 3. Install the plugin tarball. Set `EXTERNAL_HOOK_FILES`, `EXTERNAL_FRONTEND_HOOKS_URLS` and `SHEKEL_SSO_*`, plus
    `N8N_USER_MANAGEMENT_JWT_DURATION_HOURS=12`.
 4. Restart `n8n.service`.
-5. The owner invites the colleague, copies the link and does not need to send it. The colleague signs in with
+5. If groups are used: create the service account, assign the Groups Reader role, store the key, and create the
+   group (for example `n8n-users@shekel.africa`).
+6. The owner invites the colleague, copies the link and does not need to send it. The colleague signs in with
    Google.
 
 Rollback: unset `EXTERNAL_HOOK_FILES` and `EXTERNAL_FRONTEND_HOOKS_URLS`, then restart. Password sign-in is untouched.
@@ -350,5 +394,5 @@ Rollback: unset `EXTERNAL_HOOK_FILES` and `EXTERNAL_FRONTEND_HOOKS_URLS`, then r
   doubt, members make their own credentials instead.
 - **O5:** Is a handover enough for the colleague's work, or do two people need to edit the same workflow (which
   means Share 2, the license)?
-- **O4:** Do we need group-based access (Google Groups) within six months? That decides whether we add a Directory
-  API service account later.
+- **O4 (decided 2026-11-27):** group sign-in is in v1 (CTO request). Still open: the group name(s), and whether
+  Groups Reader is enough (see "Group check details").
