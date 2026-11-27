@@ -182,8 +182,10 @@ The `hd` request parameter alone is only a UI hint. The `hd` claim is what we en
     If Groups Reader is not enough, fall back to Group Administrator. It can change groups, so record that we
     accepted the risk.
 - **Not used: `checkTransitiveMembership`** (Cloud Identity). It needs Workspace Enterprise or Cloud Identity
-  Premium ([docs](https://cloud.google.com/identity/docs/how-to/query-memberships)), and `hasMember` is enough within
-  one domain.
+  Premium ([docs](https://cloud.google.com/identity/docs/how-to/query-memberships)). Shekel is on Business Standard
+  (per the CTO, 2026-11-27), so it is not available. `hasMember` is part of the Admin SDK on every Workspace edition,
+  and it is enough within one domain. Business Standard has prebuilt admin roles such as Groups Reader, but check
+  that once in the Admin console.
 - **Fail closed.** If the Directory call fails or times out (3 s), the group step refuses with
   `sso_error=group_check_failed`. Steps 1 and 2 still let in invited and allow-listed users, so a Google outage does
   not lock out staff who were invited by name.
