@@ -14,6 +14,12 @@ It is a modified copy of the software, as the Sustainable Use License requires u
 
 Remotes: `origin` = `shekelcoder/n8n`, `upstream` = `n8n-io/n8n`.
 
+`fork-main` is the **default branch** on GitHub (since 2026-11-28), so clones, PRs and the repo page start there.
+`master` exists only to track upstream. To sync it, open the `master` branch on GitHub and use **Sync fork**, or
+run `git push origin upstream/master:refs/heads/master`. Both only fast-forward. GitHub Actions are disabled on
+this fork. Keep them disabled unless we add our own workflows, because upstream's 30 scheduled workflows would
+then run from the default branch.
+
 We base `fork-main` on release tags, not on `master`, because upstream `master` is a moving
 pre-release line. Release tags (`n8n@X.Y.Z`) are what upstream publishes to npm and Docker.
 
