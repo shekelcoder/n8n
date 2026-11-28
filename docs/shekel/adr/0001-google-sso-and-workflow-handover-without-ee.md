@@ -1,6 +1,6 @@
 # 0001: Google sign-in through an external-hook plugin, and workflow handover instead of licensed sharing
 
-- **Status:** Proposed (waiting for CTO approval; no feature code until then)
+- **Status:** Accepted by the CTO on 2026-11-28, with the SSO-only rules, personal API keys blocked and the allowed-groups settings page added the same day.
 - **Date:** 2026-11-26
 - **Deciders:** CTO
 - **Base:** `fork-main` at `n8n@2.49.7`
@@ -243,11 +243,75 @@ never stops n8n from starting.
 - `SHEKEL_SSO_CLIENT_ID` and `SHEKEL_SSO_CLIENT_SECRET` (from the secret store, as other services);
 - `SHEKEL_SSO_REDIRECT_URL=https://n8n.shekel.africa/rest/shekel-sso/callback`;
 - `SHEKEL_SSO_HOSTED_DOMAIN=shekel.africa`;
-- `SHEKEL_SSO_ALLOW_EMAILS`, `SHEKEL_SSO_ALLOW_DOMAINS` and `SHEKEL_SSO_ALLOW_GROUPS` (all empty);
+- `SHEKEL_SSO_ALLOW_EMAILS`, `SHEKEL_SSO_ALLOW_DOMAINS` and `SHEKEL_SSO_ALLOW_GROUPS` (all empty). They only fill
+  the first value of the stored allow-lists. After that the settings page is where you change them (see below);
 - `SHEKEL_SSO_GROUPS_SA_KEY_FILE` (only when groups are used);
 - `SHEKEL_SSO_STATE_SECRET`.
 
 The Google OAuth client is of type "Web application", internal to the Workspace, with exactly that one redirect URI.
+
+### SSO only: no passwords for anyone except the owner (decided 2026-11-28)
+
+The aim is that staff sign in only with Google, and the owner's password stays as the emergency way in. n8n's own
+"SSO only" switch comes with its Enterprise SSO modules, so we don't use it. A hook cannot run before
+`POST /rest/login`. So we enforce this in three layers, and none of them changes n8n's code:
+
+1. **nginx on `n8n.shekel.africa` returns 403** for every route that signs in with a password or sets one. The
+   source for each route is given.
+   - `POST /rest/login` (`auth.controller.ts:61`);
+   - `POST /rest/forgot-password`, `GET /rest/resolve-password-token` and `POST /rest/change-password`
+     (`password-reset.controller.ts:63,176,202`). These also cover the reset link the owner can make with
+     `GET /rest/users/:id/password-reset-link`;
+   - `POST /rest/invitations/accept` (`invitation.controller.ts:118`);
+   - `PATCH /rest/me/password` (`me.controller.ts:130`);
+   - `POST /rest/api-keys` and `POST /rest/api-keys/:id/rotate` (`api-keys.controller.ts:42,114`). Members hold
+     `apiKey:create`. A personal API key would give public-API access without SSO, so we block creating keys.
+     The owner creates keys through the emergency path below.
+
+   `GET /rest/login`, which asks "who am I", stays open. So do the plugin's own routes. The public `igbese` host
+   already blocks all of these under ADR 0058.
+2. **SSO users never know a password.** The plugin finishes invites itself and sets a random password (see
+   "Pending invitees"). So nobody needs the invite link.
+3. **The owner's emergency access goes around nginx.** n8n listens on `127.0.0.1:5678` (ADR 0058). The owner opens
+   an SSM port-forward to that port on `Processor` and signs in there with password + MFA. This needs AWS access to
+   the host, and CloudTrail records it. Over the VPN, nobody can use a password, the owner included.
+
+Keep in mind:
+
+- Sessions that are already open still last until they expire (12 h) or the user is disabled.
+- If n8n adds a new route that sets a password, nginx will not know about it. The contract test lists every
+  `skipAuth` route and every route that changes a password, and it fails on any route that is not on the known list.
+- The nginx rules belong to the Ops thread, in `ansible/n8n-host`.
+
+### Settings page for allowed groups (decided 2026-11-28)
+
+The owner manages the allow-lists in a page, not in env vars.
+
+- **Where it is.** `GET /rest/shekel-sso/settings` serves one static HTML page with plain JavaScript and no build
+  step. It uses n8n's CSS variables, so it looks native. The frontend hook script also adds a "Google sign-in"
+  link to the user menu when the signed-in user is the owner. If that link breaks after an upgrade, the URL still
+  works.
+- **Who may use it.** Only the global owner. Every route goes through `HooksService.authMiddleware`
+  (`hooks.service.ts:122`), then a check that `role.slug === 'global:owner'`. Anyone else gets 403.
+- **The API.**
+  - `GET /rest/shekel-sso/settings/config` returns `{ groups[], emails[], domains[], updatedAt, updatedBy }`.
+  - `PUT /rest/shekel-sso/settings/config` changes them. It requires `Content-Type: application/json`, a custom
+    header `X-Shekel-SSO: 1`, and an `Origin` equal to `N8N_EDITOR_BASE_URL`. These stop cross-site writes.
+- **Checks on save.**
+  - Each group must be an address in `shekel.africa`.
+  - Each group is looked up with the Directory API `groups.get`, so a typo is caught at once. The Groups Reader
+    role covers this lookup.
+  - A group that doesn't exist is refused with a clear message.
+  - There are at most 50 entries per list.
+- **Storage.** n8n's `settings` table, key `shekel-sso.config`, as JSON, through the non-`.ee` `SettingsRepository`.
+  The plugin keeps a copy in memory and reloads it after each save. n8n runs as one process, so no cross-process
+  sync is needed.
+- **What a change does.** It takes effect at the next sign-in. Removing a group does not end open sessions. The page
+  says so and links to the Users page to disable someone.
+- **Audit.** Each change is logged with the owner's user id, the time and the entries added or removed. Group
+  addresses are not personal data.
+- **Emails and domains.** The page also edits `emails` and `domains`, with the same checks. A domain must be
+  `shekel.africa` or a subdomain of it, so no outside domain can be added by mistake.
 
 ### Part B: Sharing. Use n8n's free handover, and buy the license if real co-editing is needed
 
@@ -322,6 +386,8 @@ secrets).
 | Privilege escalation through the plugin | The plugin only finds members, or creates them when the allow-list is on. It never sets roles, and the owner and admin cannot be created through SSO. |
 | An n8n upgrade changes `HooksService` or the module paths | The start-up self-check turns this into "SSO off, passwords still work", and the contract test catches it before deploy. |
 | Hook code is a supply-chain path into the n8n process | One runtime dependency (`openid-client`), with a pinned version and lockfile. It is installed from our own tarball, not with `npm i` on the host. |
+| Someone other than the owner changes the allow-lists | Every settings route checks the owner role after n8n's own auth. Writes need JSON, a custom header and a matching `Origin`. |
+| A password still works, through an old route or a new one added in an upgrade | nginx blocks every route that signs in with a password or sets one. The contract test fails on any route it does not know. Emergency password access is only through SSM to `127.0.0.1`. |
 | Secrets in logs | The plugin never logs tokens, codes or emails. Refusals log the reason code only. |
 | Members and credentials (Part B) | Handover moves ownership. It does not make a shared editor, so the unlicensed credential-picker weakness is not exposed. |
 
@@ -363,6 +429,15 @@ secrets).
   - Assert that `/signin` loads the button script.
   - Assert that the owner's password login still works.
   - Assert that with a broken `HooksService` path, n8n still starts and password login works.
+- **Settings page:**
+  - a member and an anonymous caller get 403;
+  - a write without the header, or from the wrong `Origin`, is refused;
+  - a group that doesn't exist is refused;
+  - a valid change takes effect at the next sign-in without a restart.
+- **SSO only (contract):**
+  - list the routes n8n registers with `skipAuth`, and every route that changes a password;
+  - fail on any route that is not on the known list;
+  - in a test nginx, assert that each blocked route returns 403 and that `GET /rest/login` still works.
 - **Manual sign-off on the VPN host:** the owner and one colleague each sign in with Google. A personal Gmail is
   refused. The owner runs `handover.sh` for a non-production test workflow, and the colleague opens, edits and runs
   it after making their own credential.
@@ -377,20 +452,24 @@ secrets).
 3. Install the plugin tarball. Set `EXTERNAL_HOOK_FILES`, `EXTERNAL_FRONTEND_HOOKS_URLS` and `SHEKEL_SSO_*`, plus
    `N8N_USER_MANAGEMENT_JWT_DURATION_HOURS=12`.
 4. Restart `n8n.service`.
-5. If groups are used: create the service account, assign the Groups Reader role, store the key, and create the
+5. **Ops:** add the SSO-only nginx rules. Do this only after the first Google sign-in has worked, because the rules
+   end password sign-in over the VPN.
+6. **Ops:** check that the SSM port-forward to `127.0.0.1:5678` works for the owner.
+7. If groups are used: create the service account, assign the Groups Reader role, store the key, and create the
    group (for example `n8n-users@shekel.africa`).
-6. The owner invites the colleague, copies the link and does not need to send it. The colleague signs in with
+8. The owner invites the colleague, copies the link and does not need to send it. The colleague signs in with
    Google.
 
-Rollback: unset `EXTERNAL_HOOK_FILES` and `EXTERNAL_FRONTEND_HOOKS_URLS`, then restart. Password sign-in is untouched.
+Rollback: remove the SSO-only nginx rules first, then unset `EXTERNAL_HOOK_FILES` and
+`EXTERNAL_FRONTEND_HOOKS_URLS`, then restart.
 
 ## Open points
 
 - **O1 (legal):** `LICENSE.md` says only the main branch is licensed, and release tags sit on release branches.
   Upstream's own npm and Docker builds come from those tags, so the practical risk looks low, but legal should
   confirm. Part A doesn't depend on this, because the plugin runs on the stock npm build.
-- **O2:** Should SSO users be blocked from local passwords even if SMTP is set up later? There are two ways: refuse
-  password login for them through nginx, or keep SMTP off. This needs a decision before anyone sets up SMTP.
+- **O2 (decided 2026-11-28):** SSO only. nginx blocks every password route, and the owner's emergency access goes
+  through SSM. With these routes blocked, whether SMTP is set up no longer matters for sign-in.
 - **O3 (legal/CTO):** Moving a workflow with "share credentials" creates `credential:user` rows through n8n's own
   ungated transfer endpoint. We think that is fine, because it is n8n's own free feature used as shipped. If in
   doubt, members make their own credentials instead.
