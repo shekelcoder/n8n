@@ -23,8 +23,8 @@ then run from the default branch.
 We base `fork-main` on release tags, not on `master`, because upstream `master` is a moving
 pre-release line. Release tags (`n8n@X.Y.Z`) are what upstream publishes to npm and Docker.
 
-Our changes live in separate folders where possible: `docs/shekel/` and any package under
-`packages/@shekel/`. Keep edits to upstream files small and list each one in
+Our changes live in separate folders where possible: `docs/shekel/` and `shekel/` (our own packages, kept outside the
+pnpm workspace). Keep edits to upstream files small and list each one in
 `docs/shekel/upstream-touchpoints.md`, so merges stay cheap.
 
 ## Pulling a new upstream release
