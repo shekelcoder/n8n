@@ -73,13 +73,13 @@ This is an extension of the ADR 0001 settings page (`/rest/shekel-sso/settings`)
    "Continue as me" and one button per group.
    - The page is bound to a short-lived pending-choice cookie:
      - an HS256 token holding `{ personId, groups[], nonce }`;
-     - signed with a key derived from n8n's JWT secret;
+     - signed with a key derived from `SHEKEL_SSO_STATE_SECRET` (as built; keeps the plugin out of n8n's key handling);
      - 2-minute expiry;
      - `HttpOnly`, `Secure`, `SameSite=Lax`, path `/rest/shekel-sso/`.
    - The choice is sent as a `POST` with the nonce. The plugin checks `Origin` as on the settings page.
 5. On a group choice, the plugin **checks membership again**. It also checks that the account is still enabled.
    - It then issues the normal n8n cookie for the group account: `AuthService.issueCookie(res, groupUser, false)`.
-   - The cookie gets the same 12-hour lifetime as any session.
+   - The cookie gets the same 12-hour lifetime as any session (with refresh off; ADR 0001 amendment A1).
 6. The plugin writes an audit entry (below) and redirects to the editor.
 
 The plugin injects a frontend hook that adds a **"Switch account"** item to the user menu. It points to
@@ -155,7 +155,7 @@ This is the closest call in this fork, so it is written out:
 
 | Threat | Control |
 |---|---|
-| Someone who has left the group keeps using the group account | Membership is checked at every group sign-in. The session lasts at most 12 hours. For immediate removal, the owner turns the group account off and on, which rotates its password and ends all its sessions. |
+| Someone who has left the group keeps using the group account | Membership is checked at every group sign-in. The session lasts at most 12 hours, with refresh off (ADR 0001, A1). For immediate removal, the owner turns the group account off and on, which rotates its password and ends all its sessions. |
 | A person forges the chooser `POST` to pick a group they are not in | The pending-choice token is signed and lists only the groups the plugin found. Membership is checked again on `POST`. The token expires after 2 minutes and is single-use (the nonce is kept in memory until expiry). |
 | CSRF on the chooser | `SameSite=Lax` cookie, `POST` only, `Origin` check, nonce. |
 | A Google outage stops group sign-in | Fails closed: no group options. People still sign in as themselves. |

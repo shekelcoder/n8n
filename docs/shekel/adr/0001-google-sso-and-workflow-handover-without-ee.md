@@ -1,6 +1,6 @@
 # 0001: Google sign-in through an external-hook plugin, and workflow handover instead of licensed sharing
 
-- **Status:** Accepted by the CTO on 2026-11-28, with the SSO-only rules, personal API keys blocked and the allowed-groups settings page added the same day.
+- **Status:** Accepted by the CTO on 2026-11-28, with the SSO-only rules, personal API keys blocked and the allowed-groups settings page added the same day. Amended on 2026-12-04 with facts found while building the plugin (see "Amendments").
 - **Date:** 2026-11-26
 - **Deciders:** CTO
 - **Base:** `fork-main` at `n8n@2.49.7`
@@ -195,7 +195,9 @@ The `hd` request parameter alone is only a UI hint. The `hd` claim is what we en
   - At each SSO sign-in, those users must still be in a listed group, even though they now have a user row.
     Otherwise they are refused.
   - Users invited by name are not affected.
-  - An open session ends within 12 h. To cut access at once, `disabled = true` in n8n (off-boarding runbook).
+  - An open session ends within 12 h (needs `N8N_USER_MANAGEMENT_JWT_REFRESH_TIMEOUT_HOURS=-1`, see A1). n8n has
+    no unlicensed way to set `disabled` (A2), so access cannot be cut at once through n8n's own switch; delete the
+    n8n user instead.
 - **A group address cannot sign in itself.** A Google Group is a mailing list, not an account. Only its member
   accounts sign in. A shared mailbox that is a real account (a user, not a group) is just another email on the
   email allow-list, and we advise against it, because it hides who did what.
@@ -224,7 +226,8 @@ With it, a Google sign-in would count as passing the n8n MFA of a user who turne
 - `GET /rest/login` accepts such a cookie (`auth.controller.ts:197`, `allowSkipMFA`).
 - The cookie has no `browserId`, so n8n skips the browser-binding check (`auth.service.ts:445-447`). This is a small
   loss compared with a password login. We accept it on a VPN-only host.
-- Set `N8N_USER_MANAGEMENT_JWT_DURATION_HOURS=12`.
+- Set `N8N_USER_MANAGEMENT_JWT_DURATION_HOURS=12` and `N8N_USER_MANAGEMENT_JWT_REFRESH_TIMEOUT_HOURS=-1`. Without
+  the second, n8n renews an active session before it expires, so a session has no upper limit (A1).
 - Sign-out uses n8n's normal `/rest/logout`.
 
 **Break-glass.** The owner keeps a local password, and n8n MFA if turned on, at `/signin`. If the owner has n8n MFA,
@@ -267,6 +270,12 @@ The aim is that staff sign in only with Google, and the owner's password stays a
    - `POST /rest/api-keys` and `POST /rest/api-keys/:id/rotate` (`api-keys.controller.ts:42,114`). Members hold
      `apiKey:create`. A personal API key would give public-API access without SSO, so we block creating keys.
      The owner creates keys through the emergency path below.
+   - Also blocked (A3): the email-change routes (`GET /rest/resolve-change-email-token`,
+     `POST /rest/confirm-email-change`), because SSO matches people by email, and the MCP server API key routes
+     (`GET /rest/mcp/api-key`, `POST /rest/mcp/api-key/rotate`), because that key works without SSO.
+   - **The rules must be case-insensitive regex locations that also match trailing slashes** (A3). n8n's routers
+     ignore case and a trailing slash, so `location =` rules are bypassed by `POST /rest/LOGIN/`. The plugin repo
+     ships the snippet as `deploy/nginx-sso-only.conf`.
 
    `GET /rest/login`, which asks "who am I", stays open. So do the plugin's own routes. The public `igbese` host
    already blocks all of these under ADR 0058.
@@ -278,7 +287,7 @@ The aim is that staff sign in only with Google, and the owner's password stays a
 
 Keep in mind:
 
-- Sessions that are already open still last until they expire (12 h) or the user is disabled.
+- Sessions that are already open still last until they expire (12 h, with refresh off, A1) or the user is deleted.
 - If n8n adds a new route that sets a password, nginx will not know about it. The contract test lists every
   `skipAuth` route and every route that changes a password, and it fails on any route that is not on the known list.
 - The nginx rules belong to the Ops thread, in `ansible/n8n-host`.
@@ -321,7 +330,9 @@ not license-gated:
 - The owner (global owner role) can see and edit every workflow, so the owner never loses access.
 - To give a workflow to a member, the owner calls n8n's **documented public API**:
   `PUT /api/v1/workflows/:id/transfer` with `{ "destinationProjectId": "<member's personal project>" }`, using an
-  owner API key. `shekel/scripts/handover.sh <workflowId> <memberEmail>` wraps that call. The backend needs only
+  owner API key. `scripts/handover.sh <workflowId> <destinationProjectId>` in the plugin repo wraps that call. It takes the project
+  ID, not an email, because the public API cannot list projects without a licence (A4); the settings page shows the
+  personal project ID for an email. The backend needs only
   `workflow:move` on the source and `workflow:create` on the destination, which the owner has globally
   (`workflows.controller.ts:665-666`, `workflows.public.controller.ts:561`).
 - The editor **hides** "Change owner" and the project picker unless team projects are licensed
@@ -378,10 +389,10 @@ secrets).
 | A company account that was never invited | Refused unless the domain allow-list is on. The default is off. |
 | CSRF or a code swapped in at the callback | `state` and PKCE are bound to a signed short-lived cookie, and the nonce is checked in the ID token. |
 | A forged or replayed ID token | `openid-client` checks the signature against Google's JWKS, plus the issuer, audience and expiry. The token is fetched over TLS on the back channel and never taken from the browser. |
-| A user is removed from Google but still holds a session | The session lasts at most 12 h. Off-boarding also means `disabled = true` in n8n, which ends the session at once (`auth.service.ts:471`). This goes in the off-boarding runbook. |
+| A user is removed from Google but still holds a session | The session lasts at most 12 h, with refresh off (A1). n8n's `disabled` flag cannot be set without a licence (A2), so off-boarding deletes the n8n user (transferring their workflows), which ends the session at once. This goes in the off-boarding runbook. |
 | An SSO user gets a local password through "forgot password" | Reset mail needs n8n's SMTP settings (`N8N_SMTP_*`). We have not checked whether `Processor` sets them. That is open point O2. |
 | The groups service-account key leaks | It has no domain-wide delegation and only the read-only Groups Reader role, so it can read group memberships and nothing else. The file is 0400 and owned by the n8n user. Rotate it yearly. |
-| Someone is removed from the group but keeps access | Users created through a group are checked against the group at every sign-in. Open sessions last at most 12 h, and `disabled = true` ends one at once. |
+| Someone is removed from the group but keeps access | Users created through a group are checked against the group at every sign-in. Open sessions last at most 12 h, with refresh off (A1). Deleting the user ends one at once. |
 | A Groups API outage | The group step fails closed. Users invited by name still get in. |
 | Privilege escalation through the plugin | The plugin only finds members, or creates them when the allow-list is on. It never sets roles, and the owner and admin cannot be created through SSO. |
 | An n8n upgrade changes `HooksService` or the module paths | The start-up self-check turns this into "SSO off, passwords still work", and the contract test catches it before deploy. |
@@ -450,7 +461,7 @@ secrets).
 1. Upgrade production to 2.49.x.
 2. Create the Google OAuth client and store the secrets.
 3. Install the plugin tarball. Set `EXTERNAL_HOOK_FILES`, `EXTERNAL_FRONTEND_HOOKS_URLS` and `SHEKEL_SSO_*`, plus
-   `N8N_USER_MANAGEMENT_JWT_DURATION_HOURS=12`.
+   `N8N_USER_MANAGEMENT_JWT_DURATION_HOURS=12` and `N8N_USER_MANAGEMENT_JWT_REFRESH_TIMEOUT_HOURS=-1`.
 4. Restart `n8n.service`.
 5. **Ops:** add the SSO-only nginx rules. Do this only after the first Google sign-in has worked, because the rules
    end password sign-in over the VPN.
@@ -477,3 +488,23 @@ Rollback: remove the SSO-only nginx rules first, then unset `EXTERNAL_HOOK_FILES
   means Share 2, the license)?
 - **O4 (decided 2026-11-27):** group sign-in is in v1 (CTO request). Still open: the group name(s), and whether
   Groups Reader is enough (see "Group check details").
+
+## Amendments
+
+Recorded on 2026-12-04, while building and testing the plugin (`shekelcoder/n8n-google-sso`) against n8n 2.49.7. They
+correct facts. They do not change the decision.
+
+- **A1, session length.** n8n renews an active session's cookie when it is close to expiry
+  (`N8N_USER_MANAGEMENT_JWT_REFRESH_TIMEOUT_HOURS`). The "at most 12 h" statements hold only with that variable set to
+  `-1`. Ops sets it with the other variables.
+- **A2, `disabled`.** Only the licensed LDAP and SCIM features set a user's `disabled` flag. n8n's core has no
+  unlicensed route or service for it, and the plugin does not write it, because that would add a licensed capability.
+  To cut a person's access at once, delete their n8n user. For a group account (ADR 0002), the owner turns it off,
+  which rotates its password.
+- **A3, nginx.** n8n's Express routers ignore letter case and a trailing slash, so exact `location =` rules can be
+  bypassed. The rules are `location ~* ^/rest/<path>/*$`, and no `location ^~ /rest/` may sit in the server block. The
+  contract suite runs the snippet in a real nginx and sends changed spellings of each route. The email-change and MCP
+  API key routes are blocked too (see "SSO only").
+- **A4, handover.** The script takes a destination project ID. Listing projects through the public API is licensed
+  (`feat:projectRole:admin`); the plugin's settings page looks up a personal project ID by email instead. An
+  unlicensed owner API key can call the transfer endpoint; the contract suite proves it.
